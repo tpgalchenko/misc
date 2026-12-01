@@ -1,0 +1,7 @@
+edge-tts>=7.4.2
+imageio-ffmpeg>=0.5.0
+aiohttp>=3.9.0
+hanja>=0.15.1  # local Hanja -> Hangul conversion for SRT text
+
+# Optional: only needed for `--engine melo`. Install separately from GitHub:
+#   pip install "git+https://github.com/myshell-ai/MeloTTS.git"
