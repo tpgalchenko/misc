@@ -1,12 +1,15 @@
 # Korean stories → MP3 + SRT + MP4
 
 `stories_to_audio.py` reads text files whose stories start with a line beginning
-with `===`, and produces one MP3, one SRT and one MP4 file **per story**. It can
-use either Microsoft Edge's online TTS ([edge-tts](https://github.com/rany2/edge-tts))
-or local [MeloTTS](https://github.com/myshell-ai/MeloTTS), selectable with
-`--engine`. Generated SRT cue text is always converted from Hanja to Hangul; an
-optional LLM step can also normalize the mixed Hanja/Korean text to natural
-Hangul before synthesis.
+with `===`. By default it combines every story in a lesson into **one MP3, one
+SRT and one MP4 file**, announces each story with `n번째 이야기`, and inserts a
+pause between stories. Use `--per-story` to produce one file per story instead.
+The tool can use Microsoft Edge's online TTS
+([edge-tts](https://github.com/rany2/edge-tts)) or local
+[MeloTTS](https://github.com/myshell-ai/MeloTTS), selectable with `--engine`.
+Generated SRT cue text is always converted from Hanja to Hangul; an optional LLM
+step can also normalize the mixed Hanja/Korean text to natural Hangul before
+synthesis.
 
 ## Install
 
@@ -40,11 +43,17 @@ route for MeloTTS.
 ## Usage
 
 ```powershell
-# One file, female Korean voice, 10% faster (MP3 + SRT + MP4)
+# One combined MP3/SRT/MP4 per lesson, female Korean voice, 10% faster
 python stories_to_audio.py texts/lesson001.stories.txt --voice ko-KR-SunHiNeural --speed 1.1
 
-# All files in texts/, nested output folders, 4 parallel requests
+# All lessons, nested output folders, 4 parallel requests
 python stories_to_audio.py texts --pattern "*.stories.txt" --output-dir output --jobs 4
+
+# 1.5 seconds of silence between stories (the default is 1.0 second)
+python stories_to_audio.py texts --story-gap 1.5
+
+# Old behavior: separate MP3/SRT/MP4 for every story
+python stories_to_audio.py texts --per-story
 
 # Normalize Hanja -> Hangul with Qwen via DashScope
 $env:DASHSCOPE_API_KEY = "sk-..."
@@ -78,9 +87,11 @@ Main options:
 | `--pattern GLOB` | Glob used for directory inputs (default `*.txt`) |
 | `--include-title` | Also speak the `===` title (off by default) |
 | `--flat` | Write all files directly into the output dir instead of per-source folders |
-| `--overwrite` | Reconvert stories whose outputs already exist (skipped by default) |
+| `--per-story`, `--split-stories` | Write one MP3/SRT/MP4 per story instead of one per lesson |
+| `--story-gap SECONDS` | Silence between stories in a combined file (default 1.0) |
+| `--overwrite` | Reconvert outputs that already exist (skipped by default) |
 | `--jobs N` | Concurrent requests (default 4; lower this if the service rate-limits) |
-| `--limit N` | Convert at most N stories |
+| `--limit N` | Convert at most N lessons, or N stories with `--per-story` |
 | `--dry-run`, `--quiet` | Planning / quieter output |
 | `--no-video` | Skip MP4 creation (MP3 + SRT only) |
 | `--video-size WxH`, `--video-fps N` | Black-frame video settings (default `1280x720`, 1 fps) |
@@ -112,12 +123,28 @@ Run `--list-voices` for the current list (Edge engine only).
 | SRT source | Edge `SentenceBoundary` events | MeloTTS has no boundary events, so the text is split into sentences and synthesized segment-by-segment; cue timings come from measured WAV durations |
 | Concurrency | `--jobs` parallel requests | `--jobs` tasks, but MeloTTS itself is serialized with a lock (the model is not thread-safe) |
 
-Both engines write the same MP3 + SRT + MP4 output layout, and both can be
-combined with `--llm-normalize`.
+Both engines support the same combined/per-story MP3 + SRT + MP4 layouts, and
+both can be combined with `--llm-normalize`.
 
 ## Output layout
 
-For `texts/lesson001.stories.txt`, story 1 produces:
+By default, `texts/lesson001.stories.txt` produces one combined file set:
+
+```
+output/
+  lesson001/
+    lesson001.mp3
+    lesson001.srt
+    lesson001.mp4
+  .llm_cache/            # only with --llm-normalize
+    <sha256>.txt
+```
+
+The combined audio starts with `1번째 이야기`, then story 1, then
+`--story-gap` seconds of silence, then `2번째 이야기`, and so on. Announcement
+text and story text both appear in the SRT with matching timings.
+
+With `--per-story`, the old layout is used instead:
 
 ```
 output/
@@ -127,12 +154,11 @@ output/
     lesson001_story_001.mp4
     lesson001_story_002.mp3
     ...
-  .llm_cache/            # only with --llm-normalize
-    <sha256>.txt
 ```
 
-The ordinal is always zero-padded to three digits. A story is skipped only when
-*all* requested outputs already exist; if just the MP4 is missing, only the video
+Each per-story file also starts with its own `n번째 이야기` announcement. The
+ordinal is always zero-padded to three digits. An output is skipped only when
+*all* requested files already exist; if just the MP4 is missing, only the video
 is regenerated. Partial files are written with a `.part` suffix and renamed only
 after success.
 
@@ -165,7 +191,8 @@ to change the frame settings, or `--no-video` to disable MP4 output entirely.
 ## Notes on the sample texts
 
 The `===` title is not spoken by default; use `--include-title` if you want it
-narrated.
+narrated. The ordinal announcement (`n번째 이야기`) is always spoken before each
+story and is included in the SRT.
 
 ## Answers to your questions
 

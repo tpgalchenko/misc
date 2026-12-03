@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Convert `===`-delimited Korean stories into MP3, SRT and MP4 files.
 
+By default every story in a source lesson is joined into one MP3/SRT/MP4 file.
+Each story is introduced with an ``n번째 이야기`` announcement and stories are
+separated by a configurable pause. Use ``--per-story`` for one file per story.
+
 Two TTS engines are supported:
   * edge - Microsoft Edge online TTS via `edge-tts` (default)
   * melo - local MeloTTS via `melo.api.TTS`
 
 Sentence-boundary events are used for SRT files with Edge TTS. MeloTTS has no
-boundary events, so each story is synthesized sentence-by-sentence and the SRT
-is built from the measured durations of those segments.
+boundary events, so each text chunk is synthesized sentence-by-sentence and the
+SRT is built from the measured durations of those segments.
 """
 
 from __future__ import annotations
@@ -39,6 +43,11 @@ from hanja_normalizer import (
 DEFAULT_ENGINE = "edge"
 DEFAULT_VOICE = "ko-KR-SunHiNeural"
 DEFAULT_PATTERN = "*.txt"
+DEFAULT_STORY_GAP = 1.0
+ANNOUNCEMENT_GAP = 0.4
+AUDIO_SAMPLE_RATE = 24_000
+AUDIO_CHANNELS = 1
+AUDIO_SAMPLE_WIDTH = 2
 TITLE_RE = re.compile(r"^\s*={3,}\s*(.*?)\s*$")
 SIZE_RE = re.compile(r"^\d+x\d+$")
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
@@ -54,10 +63,19 @@ class Story:
 
 @dataclass(frozen=True)
 class ConversionTask:
-    story: Story
+    source: Path
+    stories: tuple[Story, ...]
     mp3: Path
     srt: Path
     mp4: Path
+
+
+@dataclass
+class AudioChunk:
+    wav: Path
+    cues: list[Subtitle]
+    duration: float
+    gap_after: float = 0.0
 
 
 def parse_stories(text: str, source: Path) -> list[Story]:
@@ -105,6 +123,11 @@ def spoken_text(story: Story, include_title: bool) -> str:
     return "\n\n".join(parts).strip()
 
 
+def story_announcement(story: Story) -> str:
+    """Text spoken before each story in the rendered output."""
+    return f"{story.ordinal}번째 이야기"
+
+
 def speed_to_rate(speed: float) -> str:
     """Convert a multiplier (1.0 = normal) into an edge-tts rate string."""
     if not 0.5 <= speed <= 2.0:
@@ -137,8 +160,10 @@ def wav_duration(path: Path) -> float:
         return wav_file.getnframes() / wav_file.getframerate()
 
 
-def build_srt_from_segments(segments: Sequence[str], durations: Sequence[float]) -> str:
-    """Build an SRT from sequential segments with measured durations."""
+def build_cues_from_segments(
+    segments: Sequence[str], durations: Sequence[float]
+) -> list[Subtitle]:
+    """Build cues from sequential segments with measured durations."""
     cues: list[Subtitle] = []
     start = 0.0
     for index, (segment, duration) in enumerate(zip(segments, durations), 1):
@@ -152,22 +177,56 @@ def build_srt_from_segments(segments: Sequence[str], durations: Sequence[float])
             )
         )
         start = end
-    return compose(cues)
+    return cues
+
+
+def build_srt_from_segments(segments: Sequence[str], durations: Sequence[float]) -> str:
+    """Build an SRT from sequential segments with measured durations."""
+    return compose(build_cues_from_segments(segments, durations))
+
+
+def offset_cues(cues: Sequence[Subtitle], offset: float) -> list[Subtitle]:
+    """Shift cue timings by a number of seconds."""
+    shift = timedelta(seconds=offset)
+    return [replace(cue, start=cue.start + shift, end=cue.end + shift) for cue in cues]
+
+
+def reindex_cues(cues: Sequence[Subtitle]) -> list[Subtitle]:
+    """Renumber cues sequentially after combining multiple audio chunks."""
+    return [replace(cue, index=index) for index, cue in enumerate(cues, 1)]
+
+
+def source_stem(source: Path) -> str:
+    stem = source.stem
+    if stem.endswith(".stories"):
+        stem = stem[: -len(".stories")]
+    return stem
 
 
 def output_paths(
     source: Path, output_dir: Path, story: Story, *, flat: bool
 ) -> tuple[Path, Path, Path]:
     """Return the MP3, SRT and MP4 paths for one story."""
-    stem = source.stem
-    if stem.endswith(".stories"):
-        stem = stem[: -len(".stories")]
+    stem = source_stem(source)
     directory = output_dir if flat else output_dir / stem
     base = f"{stem}_story_{story.ordinal:03d}"
     return (
         directory / f"{base}.mp3",
         directory / f"{base}.srt",
         directory / f"{base}.mp4",
+    )
+
+
+def lesson_output_paths(
+    source: Path, output_dir: Path, *, flat: bool
+) -> tuple[Path, Path, Path]:
+    """Return the MP3, SRT and MP4 paths for one whole lesson."""
+    stem = source_stem(source)
+    directory = output_dir if flat else output_dir / stem
+    return (
+        directory / f"{stem}.mp3",
+        directory / f"{stem}.srt",
+        directory / f"{stem}.mp4",
     )
 
 
@@ -203,8 +262,8 @@ def expand_inputs(inputs: Sequence[str], pattern: str) -> list[Path]:
     return sorted(found, key=lambda p: str(p).casefold())
 
 
-def build_srt(submaker: edge_tts.SubMaker) -> str:
-    """Compose an SRT with non-overlapping, chronologically ordered cues."""
+def adjusted_cues(submaker: edge_tts.SubMaker) -> list[Subtitle]:
+    """Return non-overlapping, chronologically ordered cues."""
     cues = sorted(submaker.cues, key=lambda cue: (cue.start, cue.end, cue.index))
     adjusted = []
     for index, cue in enumerate(cues):
@@ -212,7 +271,12 @@ def build_srt(submaker: edge_tts.SubMaker) -> str:
         if index + 1 < len(cues):
             end = min(end, cues[index + 1].start)
         adjusted.append(replace(cue, end=end))
-    return compose(adjusted)
+    return adjusted
+
+
+def build_srt(submaker: edge_tts.SubMaker) -> str:
+    """Compose an SRT with non-overlapping, chronologically ordered cues."""
+    return compose(adjusted_cues(submaker))
 
 
 def get_ffmpeg_exe() -> str:
@@ -285,6 +349,85 @@ async def run_ffmpeg(command: list[str], *, what: str) -> None:
         raise RuntimeError(f"{what}: {detail[:400]}")
 
 
+async def decode_to_wav(src: Path, dst: Path, ffmpeg_exe: str) -> float:
+    """Decode any TTS audio to the canonical mono 24 kHz WAV used for merging."""
+    await run_ffmpeg(
+        [
+            ffmpeg_exe,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-c:a",
+            "pcm_s16le",
+            "-ac",
+            str(AUDIO_CHANNELS),
+            "-ar",
+            str(AUDIO_SAMPLE_RATE),
+            "-f",
+            "wav",
+            str(dst),
+        ],
+        what=f"ffmpeg failed to decode {src.name} to WAV",
+    )
+    if not dst.is_file() or dst.stat().st_size == 0:
+        raise RuntimeError(f"ffmpeg produced no WAV data for {src.name}")
+    return wav_duration(dst)
+
+
+def write_combined_wav(chunks: Sequence[AudioChunk], out: Path) -> None:
+    """Concatenate canonical WAV chunks, inserting each chunk's trailing gap."""
+    with wave.open(str(out), "wb") as output:
+        output.setnchannels(AUDIO_CHANNELS)
+        output.setsampwidth(AUDIO_SAMPLE_WIDTH)
+        output.setframerate(AUDIO_SAMPLE_RATE)
+
+        for chunk in chunks:
+            with wave.open(str(chunk.wav), "rb") as source:
+                if (
+                    source.getnchannels() != AUDIO_CHANNELS
+                    or source.getsampwidth() != AUDIO_SAMPLE_WIDTH
+                    or source.getframerate() != AUDIO_SAMPLE_RATE
+                ):
+                    raise RuntimeError(f"unexpected WAV format in {chunk.wav.name}")
+                while True:
+                    frames = source.readframes(65536)
+                    if not frames:
+                        break
+                    output.writeframes(frames)
+
+            if chunk.gap_after > 0:
+                gap_frames = int(round(chunk.gap_after * AUDIO_SAMPLE_RATE))
+                silence = b"\x00" * gap_frames * AUDIO_SAMPLE_WIDTH * AUDIO_CHANNELS
+                output.writeframes(silence)
+
+
+def cues_for_chunk(
+    cues: Sequence[Subtitle], text: str, duration: float
+) -> list[Subtitle]:
+    """Clamp cue times to the measured chunk duration, with a text fallback."""
+    duration = max(duration, 0.01)
+    if not cues:
+        return [Subtitle(1, timedelta(0), timedelta(seconds=duration), text)]
+
+    result: list[Subtitle] = []
+    for cue in cues:
+        start = min(max(cue.start.total_seconds(), 0.0), duration)
+        end = min(max(cue.end.total_seconds(), start + 0.01), duration)
+        if start < duration:
+            result.append(
+                replace(
+                    cue,
+                    start=timedelta(seconds=start),
+                    end=timedelta(seconds=end),
+                )
+            )
+    return result or [Subtitle(1, timedelta(0), timedelta(seconds=duration), text)]
+
+
 async def generate_video(
     mp3: Path,
     mp4: Path,
@@ -333,10 +476,10 @@ async def generate_video(
         print(f"VIDEO  {mp4.name}")
 
 
-async def synthesize_edge(
+async def synthesize_edge_audio(
     text: str, mp3_tmp: Path, *, voice: str, rate: str
-) -> str:
-    """Synthesize with Edge TTS; return the SRT content."""
+) -> list[Subtitle]:
+    """Synthesize with Edge TTS; return the cue list for this chunk."""
     communicate = edge_tts.Communicate(
         text, voice, rate=rate, boundary="SentenceBoundary"
     )
@@ -349,10 +492,17 @@ async def synthesize_edge(
                 submaker.feed(chunk)
     if mp3_tmp.stat().st_size == 0:
         raise RuntimeError("the service returned no audio data")
-    return build_srt(submaker)
+    return adjusted_cues(submaker)
 
 
-async def synthesize_melo(
+async def synthesize_edge(
+    text: str, mp3_tmp: Path, *, voice: str, rate: str
+) -> str:
+    """Synthesize with Edge TTS; return the SRT content."""
+    return compose(await synthesize_edge_audio(text, mp3_tmp, voice=voice, rate=rate))
+
+
+async def synthesize_melo_audio(
     text: str,
     mp3_tmp: Path,
     *,
@@ -361,8 +511,8 @@ async def synthesize_melo(
     speed: float,
     max_chars: int,
     ffmpeg_exe: str,
-) -> str:
-    """Synthesize segment-by-segment with MeloTTS; return the SRT content."""
+) -> list[Subtitle]:
+    """Synthesize segment-by-segment with MeloTTS; return chunk cues."""
     segments = split_for_melo(text, max_chars)
     if not segments:
         raise RuntimeError("no text segments to synthesize")
@@ -416,7 +566,71 @@ async def synthesize_melo(
 
     if mp3_tmp.stat().st_size == 0:
         raise RuntimeError("MeloTTS produced an empty MP3")
-    return build_srt_from_segments(segments, durations)
+    return build_cues_from_segments(segments, durations)
+
+
+async def synthesize_melo(
+    text: str,
+    mp3_tmp: Path,
+    *,
+    model: object,
+    speaker_id: int,
+    speed: float,
+    max_chars: int,
+    ffmpeg_exe: str,
+) -> str:
+    """Synthesize with MeloTTS; return the SRT content."""
+    return compose(
+        await synthesize_melo_audio(
+            text,
+            mp3_tmp,
+            model=model,
+            speaker_id=speaker_id,
+            speed=speed,
+            max_chars=max_chars,
+            ffmpeg_exe=ffmpeg_exe,
+        )
+    )
+
+
+async def synthesize_chunk_to_wav(
+    text: str,
+    workdir: Path,
+    basename: str,
+    *,
+    engine: str,
+    voice: str,
+    rate: str,
+    speed: float,
+    melo_model: object | None,
+    melo_speaker_id: int | None,
+    melo_max_chars: int,
+    melo_lock: asyncio.Lock,
+    ffmpeg_exe: str,
+) -> AudioChunk:
+    """Synthesize one text chunk and decode it to the canonical merge format."""
+    mp3 = workdir / f"{basename}.mp3"
+    if engine == "edge":
+        cues = await synthesize_edge_audio(text, mp3, voice=voice, rate=rate)
+    else:
+        async with melo_lock:
+            cues = await synthesize_melo_audio(
+                text,
+                mp3,
+                model=melo_model,
+                speaker_id=melo_speaker_id,  # type: ignore[arg-type]
+                speed=speed,
+                max_chars=melo_max_chars,
+                ffmpeg_exe=ffmpeg_exe,
+            )
+
+    wav = workdir / f"{basename}.wav"
+    duration = await decode_to_wav(mp3, wav, ffmpeg_exe)
+    return AudioChunk(
+        wav=wav,
+        cues=cues_for_chunk(cues, text, duration),
+        duration=duration,
+    )
 
 
 async def synthesize(
@@ -437,14 +651,27 @@ async def synthesize(
     ffmpeg_exe: str | None,
     video_size: str,
     video_fps: int,
+    story_gap: float,
     semaphore: asyncio.Semaphore,
     quiet: bool,
 ) -> bool:
-    """Synthesize one story; return True on success (including skipped files)."""
+    """Render one combined lesson or one per-story file."""
     async with semaphore:
-        text = spoken_text(task.story, include_title)
-        if not text:
-            print(f"WARNING: empty story skipped: {task.story.source}", file=sys.stderr)
+        entries: list[tuple[Story, str]] = []
+        for story in task.stories:
+            text = spoken_text(story, include_title)
+            if not text:
+                print(
+                    f"WARNING: empty story skipped: {story.source} #{story.ordinal}",
+                    file=sys.stderr,
+                )
+                continue
+            entries.append((story, text))
+        if not entries:
+            print(
+                f"WARNING: no non-empty stories in {task.source}",
+                file=sys.stderr,
+            )
             return False
 
         need_audio = overwrite or not (task.mp3.is_file() and task.srt.is_file())
@@ -460,33 +687,99 @@ async def synthesize(
 
         try:
             if need_audio:
-                if normalizer is not None and contains_hanja(text):
-                    text, cached = await normalizer.normalize(text)
-                    if not quiet:
-                        label = "CACHE" if cached else "LLM  "
-                        print(f"{label}  {task.story.source.name} #{task.story.ordinal}")
+                normalized: list[tuple[Story, str]] = []
+                for story, text in entries:
+                    if normalizer is not None and contains_hanja(text):
+                        text, cached = await normalizer.normalize(text)
+                        if not quiet:
+                            label = "CACHE" if cached else "LLM  "
+                            print(f"{label}  {story.source.name} #{story.ordinal}")
+                    normalized.append((story, text))
 
+                ffmpeg = ffmpeg_exe or get_ffmpeg_exe()
                 mp3_tmp = task.mp3.with_name(task.mp3.name + ".part")
                 srt_tmp = task.srt.with_name(task.srt.name + ".part")
-                if engine == "edge":
-                    srt_content = await synthesize_edge(
-                        text, mp3_tmp, voice=voice, rate=rate
-                    )
-                else:
-                    async with melo_lock:
-                        srt_content = await synthesize_melo(
-                            text,
-                            mp3_tmp,
-                            model=melo_model,
-                            speaker_id=melo_speaker_id,  # type: ignore[arg-type]
+
+                with tempfile.TemporaryDirectory(dir=task.mp3.parent) as tmp_name:
+                    workdir = Path(tmp_name)
+                    chunks: list[AudioChunk] = []
+                    for index, (story, text) in enumerate(normalized):
+                        announcement = story_announcement(story)
+                        announcement_chunk = await synthesize_chunk_to_wav(
+                            announcement,
+                            workdir,
+                            f"{index:04d}_announcement",
+                            engine=engine,
+                            voice=voice,
+                            rate=rate,
                             speed=speed,
-                            max_chars=melo_max_chars,
-                            ffmpeg_exe=ffmpeg_exe or get_ffmpeg_exe(),
+                            melo_model=melo_model,
+                            melo_speaker_id=melo_speaker_id,
+                            melo_max_chars=melo_max_chars,
+                            melo_lock=melo_lock,
+                            ffmpeg_exe=ffmpeg,
                         )
+                        announcement_chunk.cues = [
+                            Subtitle(
+                                1,
+                                timedelta(0),
+                                timedelta(seconds=announcement_chunk.duration),
+                                announcement,
+                            )
+                        ]
+                        announcement_chunk.gap_after = ANNOUNCEMENT_GAP
+                        chunks.append(announcement_chunk)
+
+                        story_chunk = await synthesize_chunk_to_wav(
+                            text,
+                            workdir,
+                            f"{index:04d}_story",
+                            engine=engine,
+                            voice=voice,
+                            rate=rate,
+                            speed=speed,
+                            melo_model=melo_model,
+                            melo_speaker_id=melo_speaker_id,
+                            melo_max_chars=melo_max_chars,
+                            melo_lock=melo_lock,
+                            ffmpeg_exe=ffmpeg,
+                        )
+                        story_chunk.gap_after = (
+                            story_gap if index + 1 < len(normalized) else 0.0
+                        )
+                        chunks.append(story_chunk)
+
+                    combined_wav = workdir / "combined.wav"
+                    write_combined_wav(chunks, combined_wav)
+                    await run_ffmpeg(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(combined_wav),
+                            "-c:a",
+                            "libmp3lame",
+                            "-q:a",
+                            "2",
+                            "-f",
+                            "mp3",
+                            str(mp3_tmp),
+                        ],
+                        what="ffmpeg failed to encode combined audio to MP3",
+                    )
+
+                    combined_cues: list[Subtitle] = []
+                    offset = 0.0
+                    for chunk in chunks:
+                        combined_cues.extend(offset_cues(chunk.cues, offset))
+                        offset += chunk.duration + chunk.gap_after
 
                 # Subtitles are always Hangul-only, even when the TTS input was
                 # not passed through the optional LLM normalizer.
-                srt_content = normalize_srt(srt_content)
+                srt_content = normalize_srt(compose(reindex_cues(combined_cues)))
                 srt_tmp.write_text(srt_content, encoding="utf-8-sig")
                 mp3_tmp.replace(task.mp3)
                 srt_tmp.replace(task.srt)
@@ -505,22 +798,25 @@ async def synthesize(
                     quiet=quiet,
                 )
             return True
-        except Exception as exc:  # keep going even if one story fails
+        except Exception as exc:  # keep going even if one output fails
             if mp3_tmp is not None:
                 mp3_tmp.unlink(missing_ok=True)
             if srt_tmp is not None:
                 srt_tmp.unlink(missing_ok=True)
-            print(
-                f"ERROR  {task.story.source} story {task.story.ordinal}: {exc}",
-                file=sys.stderr,
+            label = (
+                f"{task.source} story {task.stories[0].ordinal}"
+                if len(task.stories) == 1
+                else f"{task.source} ({len(task.stories)} stories)"
             )
+            print(f"ERROR  {label}: {exc}", file=sys.stderr)
             return False
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Convert ===-delimited stories into one MP3, SRT and MP4 file per story."
+            "Convert ===-delimited stories into one MP3, SRT and MP4 file per "
+            "lesson by default, or one file per story with --per-story."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -568,18 +864,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--flat", action="store_true", help="put all outputs directly in --output-dir"
     )
     parser.add_argument(
-        "--overwrite", action="store_true", help="reconvert stories with existing outputs"
+        "--overwrite", action="store_true", help="reconvert outputs that already exist"
     )
     parser.add_argument(
         "--jobs", type=int, default=4, help="number of concurrent TTS/LLM requests"
     )
     parser.add_argument(
-        "--limit", type=int, help="convert at most this many stories (useful for tests)"
+        "--limit",
+        type=int,
+        help=(
+            "convert at most this many lessons, or stories with --per-story "
+            "(useful for tests)"
+        ),
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="list planned outputs without TTS calls"
     )
     parser.add_argument("--quiet", action="store_true", help="suppress progress lines")
+
+    combined_group = parser.add_argument_group("combined lesson output")
+    combined_group.add_argument(
+        "--per-story",
+        "--split-stories",
+        dest="per_story",
+        action="store_true",
+        help="write one MP3/SRT/MP4 per story instead of one per lesson",
+    )
+    combined_group.add_argument(
+        "--story-gap",
+        type=float,
+        default=DEFAULT_STORY_GAP,
+        help="seconds of silence between stories in a combined lesson",
+    )
 
     video_group = parser.add_argument_group("MP4 video")
     video_group.add_argument(
@@ -674,6 +990,10 @@ async def run(args: argparse.Namespace) -> int:
         raise ValueError("--video-size must look like 1280x720")
     if args.video_fps < 1:
         raise ValueError("--video-fps must be at least 1")
+    if args.story_gap < 0:
+        raise ValueError("--story-gap must be zero or greater")
+    if args.limit is not None and args.limit < 1:
+        raise ValueError("--limit must be at least 1")
     rate = args.rate if args.rate is not None else speed_to_rate(args.speed)
     voice = args.voice or DEFAULT_VOICE
 
@@ -690,11 +1010,23 @@ async def run(args: argparse.Namespace) -> int:
             continue
         if not args.quiet:
             print(f"INPUT  {path} ({len(stories)} stories)")
-        for story in stories:
-            mp3, srt, mp4 = output_paths(path, args.output_dir, story, flat=args.flat)
-            tasks.append(ConversionTask(story, mp3, srt, mp4))
-            if args.limit is not None and len(tasks) >= args.limit:
-                break
+
+        if args.per_story:
+            for story in stories:
+                mp3, srt, mp4 = output_paths(
+                    path, args.output_dir, story, flat=args.flat
+                )
+                tasks.append(
+                    ConversionTask(path, (story,), mp3, srt, mp4)
+                )
+                if args.limit is not None and len(tasks) >= args.limit:
+                    break
+        else:
+            mp3, srt, mp4 = lesson_output_paths(
+                path, args.output_dir, flat=args.flat
+            )
+            tasks.append(ConversionTask(path, tuple(stories), mp3, srt, mp4))
+
         if args.limit is not None and len(tasks) >= args.limit:
             break
 
@@ -703,8 +1035,12 @@ async def run(args: argparse.Namespace) -> int:
             outputs = f"{task.mp3}, {task.srt}"
             if not args.no_video:
                 outputs += f", {task.mp4}"
-            print(f"{task.story.source} #{task.story.ordinal} -> {outputs}")
-        print(f"Planned {len(tasks)} conversion(s).")
+            if args.per_story:
+                detail = f"story {task.stories[0].ordinal}"
+            else:
+                detail = f"{len(task.stories)} stories"
+            print(f"{task.source} [{detail}] -> {outputs}")
+        print(f"Planned {len(tasks)} output(s).")
         return 0
 
     if not tasks:
@@ -712,7 +1048,7 @@ async def run(args: argparse.Namespace) -> int:
         return 2
 
     ffmpeg_exe: str | None = None
-    if not args.no_video or args.engine == "melo":
+    if not args.no_video or args.engine == "melo" or not args.per_story:
         ffmpeg_exe = get_ffmpeg_exe()
 
     melo_model: object | None = None
@@ -755,6 +1091,7 @@ async def run(args: argparse.Namespace) -> int:
                     ffmpeg_exe=ffmpeg_exe,
                     video_size=args.video_size,
                     video_fps=args.video_fps,
+                    story_gap=args.story_gap,
                     semaphore=semaphore,
                     quiet=args.quiet,
                 )
